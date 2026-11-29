@@ -1,6 +1,6 @@
 # PhigrAuth
 
-一个按 `参考/要求.md` 实现的 TTY greeter（会话管理器）：原生 Rust + GTK4，全屏 Wayland 客户端。所有画面严格由 `参考/` 下的 8 个 SVG 与 `bg.ggb` 中的 GeoGebra 构造驱动。
+一个按 `/docs/提示词/要求.md` 实现的 TTY greeter（会话管理器）：原生 Rust + GTK4，全屏 Wayland 客户端。所有画面严格由 `/docs提示词/` 下的 8 个 SVG 与 `bg.ggb` 中的 GeoGebra 构造驱动。
 
 ![overview](../docs/screenshots/overview.png)
 
@@ -240,6 +240,6 @@ cargo test
 
 ## 参考资源
 
-- `参考/*.svg`：各状态的视觉规范
-- `参考/bg.ggb`：背景构造（GeoGebra）
-- `参考/要求.md`：需求与时间轴
+- `/dosc/提示词/*.svg`：各状态的视觉规范
+- `/dosc/提示词/bg.ggb`：背景构造（GeoGebra）
+- `/dosc/提示词/要求.md`：需求与时间轴
