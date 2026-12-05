@@ -380,7 +380,12 @@ impl App {
                             // acknowledged it starts the session as soon as
                             // this greeter process exits.
                             if let Some(selected) = self.sessions.get(self.session_idx) {
-                                let (cmd, env) = sessions::greetd_spec(selected, &launch_user);
+                                let override_cmd = self.config.session_command(selected);
+                                let (cmd, env) = sessions::greetd_spec(
+                                    selected,
+                                    &launch_user,
+                                    override_cmd.as_deref(),
+                                );
                                 eprintln!("phigrauth: starting greetd session {cmd:?}");
                                 if let Err(e) = session.start(cmd, env) {
                                     self.session_error(now, format!("greetd 无法启动会话: {e}"));

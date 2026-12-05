@@ -71,8 +71,8 @@ cd packaging
 # 全屏启动（默认）
 ./target/release/phigrauth
 
-# 开发窗口模式
-./target/release/phigrauth --windowed
+# 开发窗口模式（自行提供显示，不启动合成器）
+./target/release/phigrauth --windowed --no-compositor
 
 # 不真正执行 systemctl，只显示提示（测试 F1/F2）
 ./target/release/phigrauth --dry-power
@@ -103,6 +103,14 @@ poweroff_command = ["systemctl", "poweroff"]
 reboot_command = ["systemctl", "reboot"]
 launch_session = true
 # tty_shell_command = ["/bin/bash", "-l"]
+
+[compositor]
+enabled = true
+command = ["cage", "-s", "--"]
+display_delay_ms = 0
+
+# [session_commands]
+# niri = ["/usr/bin/niri", "--session"]
 ```
 
 - `auth_backend`：`auto`（默认，检测到 `GREETD_SOCK` 时走 greetd，否则本地 PAM）、`greetd` 或 `pam`。
@@ -111,6 +119,8 @@ launch_session = true
 - `sessions_dirs`：默认由 `XDG_DATA_DIRS` 推导（通常包含 `/usr/local/share` 和 `/usr/share` 下的 `wayland-sessions`/`xsessions`）；显式配置会覆盖。
 - `launch_session = false`：验证成功后只退出，不启动会话（开发/截图用）。
 - `tty_shell_command`：可选，覆盖 `tty shell` 选项执行的命令；未设置时使用用户 passwd 中的登录 shell（`-l`）。
+- `[compositor]`：内置合成器管理（`enabled`、`command`、`display_commands`、`display_delay_ms`），详见下文“作为真正的 TTY greeter”。
+- `[session_commands]`：按会话覆盖启动命令（键为 desktop id / 显示名 / `Name`），未配置时不覆盖任何会话。
 - 会话列表来自 `.desktop` 文件；支持 `Name[zh_CN]` 等本地化名称、`TryExec` 和按 desktop id 去重；`env:` 后显示 `DesktopNames` 的首项，因此 `niri.desktop` 显示为 `niri`；`tty shell` 始终位于列表末尾。
 
 ## 认证与权限
@@ -135,7 +145,7 @@ PHIGRAUTH_DEV_PASSWORD=test \
 
 ### 作为真正的 TTY greeter
 
-GTK4 需要一个 Wayland 合成器。推荐用最小合成器 `cage` 包住本程序，并由 greetd 启动；greetd 会通过 `GREETD_SOCK` 完成认证和会话启动，因此 greeter 可以使用专用非 root 用户：
+GTK4 需要一个 Wayland 合成器。**PhigrAuth 现在自己管理合成器**：由 greetd 直接启动本程序，进程在检测不到 `WAYLAND_DISPLAY`/`DISPLAY` 时会拉起 `[compositor]` 配置的合成器，并以自己的客户端身份在其中重新执行。因此不再需要 `run.sh` 之类的包装脚本：
 
 ```toml
 # /etc/greetd/config.toml
@@ -143,15 +153,40 @@ GTK4 需要一个 Wayland 合成器。推荐用最小合成器 `cage` 包住本�
 vt = 1
 
 [default_session]
-command = "cage -s -- /usr/bin/phigrauth"
+command = "/usr/bin/phigrauth"
 user = "greeter"
 ```
+
+合成器和显示设置都在 `/etc/phigrauth/config.toml` 中配置：
+
+```toml
+[compositor]
+enabled = true
+command = ["cage", "-s", "--"]
+display_commands = [
+  ["wlr-randr", "--output", "DP-1", "--mode", "2560x1440@320Hz"],
+]
+display_delay_ms = 2000
+```
+
+- `command` 是合成器命令前缀，PhigrAuth 会在其后追加自身路径与参数。
+- `display_commands` 在合成器内部、UI 绘制前逐条执行（例如 `wlr-randr`）；`display_delay_ms` 是执行完后的等待时间，用来替代脚本里的 `sleep 2`。
+- `enabled = false`：不管理合成器，沿用外部的合成器/会话（旧的 `cage -s -- phigrauth` 方式仍然可用）。
+- 已存在 `WAYLAND_DISPLAY` 或 `DISPLAY` 时不会重复启动合成器，因此在已有桌面里运行仍正常。
+- `--no-compositor`：显式要求不启动合成器（没有显示变量时会直接报错退出）。
 
 该用户需要能打开 DRM/输入设备（通常加入 `video`、`input`、`seat` 等组，具体取决于发行版/合成器）。PhigrAuth 会自动检测 `GREETD_SOCK` 并使用 greetd 后端；不需要把 greeter 以 root 运行，也不需要 setuid 助手。
 
 `tty shell` 在 greetd 模式下由 greetd 以认证用户身份启动登录 shell；在本地 PAM 模式下则继承 greeter 的 stdio。
 
-greetd 模式下，niri 会话会直接以 `niri --session` 启动（与 `niri.service` 的 ExecStart 相同），而不是再经过 `niri-session` 包装脚本。这样可以避开 greetd 刚创建 systemd user manager 时 `niri-session` 过早退出、导致会话失败的问题。
+会话启动方式默认直接使用 `.desktop` 的 `Exec`。个别会话（例如 niri 在 greetd 刚创建 systemd user manager 时 `niri-session` 可能过早退出）可以用 `[session_commands]` 覆盖，按键为 desktop id、显示名或 `.desktop` 的 `Name`（不区分大小写）：
+
+```toml
+[session_commands]
+niri = ["/usr/bin/niri", "--session"]
+```
+
+不配置该项时不会对任何会话做特殊处理。
 
 ## 操作
 
@@ -240,6 +275,6 @@ cargo test
 
 ## 参考资源
 
-- `/dosc/提示词/*.svg`：各状态的视觉规范
-- `/dosc/提示词/bg.ggb`：背景构造（GeoGebra）
-- `/dosc/提示词/要求.md`：需求与时间轴
+- `/docs/提示词/*.svg`：各状态的视觉规范
+- `/docs/提示词/bg.ggb`：背景构造（GeoGebra）
+- `/docs/提示词/要求.md`：需求与时间轴

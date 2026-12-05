@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -7,6 +8,33 @@ pub enum AuthBackend {
     Auto,
     Pam,
     Greetd,
+}
+
+/// Optional built-in compositor management.  When enabled and no
+/// WAYLAND_DISPLAY is present, phigrauth starts the compositor itself and
+/// re-executes as its client, so greetd only has to run phigrauth.
+#[derive(Debug, Clone)]
+pub struct CompositorConfig {
+    pub enabled: bool,
+    /// Command prefix that starts the compositor.  phigrauth appends its own
+    /// executable path and arguments.
+    pub command: Vec<String>,
+    /// Commands run inside the compositor before the UI starts (for example
+    /// `wlr-randr` mode setting).  Each entry is an argv array.
+    pub display_commands: Vec<Vec<String>>,
+    /// Milliseconds to wait after `display_commands` before showing the UI.
+    pub display_delay_ms: u64,
+}
+
+impl Default for CompositorConfig {
+    fn default() -> Self {
+        CompositorConfig {
+            enabled: true,
+            command: vec!["cage".into(), "-s".into(), "--".into()],
+            display_commands: Vec::new(),
+            display_delay_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +48,10 @@ pub struct Config {
     pub reboot: Vec<String>,
     pub launch_session: bool,
     pub tty_shell_command: Option<Vec<String>>,
+    pub compositor: CompositorConfig,
+    /// Explicit commands for sessions whose `.desktop` Exec is not usable
+    /// directly, keyed by desktop id or session name (case-insensitive).
+    pub session_commands: HashMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -34,7 +66,32 @@ impl Default for Config {
             reboot: vec!["systemctl".into(), "reboot".into()],
             launch_session: true,
             tty_shell_command: None,
+            compositor: CompositorConfig::default(),
+            session_commands: HashMap::new(),
         }
+    }
+}
+
+impl Config {
+    /// Look up a configured command override for a session.  Keys are matched
+    /// against the desktop id, the display name and the .desktop Name.
+    pub fn session_command(&self, session: &crate::sessions::Session) -> Option<Vec<String>> {
+        if self.session_commands.is_empty() {
+            return None;
+        }
+        let find = |key: &str| {
+            self.session_commands
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, argv)| argv.clone())
+                .filter(|argv| !argv.is_empty())
+        };
+        session
+            .desktop_id
+            .as_deref()
+            .and_then(find)
+            .or_else(|| find(session.display()))
+            .or_else(|| find(&session.name))
     }
 }
 
@@ -49,6 +106,16 @@ struct FileConfig {
     reboot_command: Option<Vec<String>>,
     launch_session: Option<bool>,
     tty_shell_command: Option<Vec<String>>,
+    compositor: Option<FileCompositor>,
+    session_commands: Option<HashMap<String, Vec<String>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileCompositor {
+    enabled: Option<bool>,
+    command: Option<Vec<String>>,
+    display_commands: Option<Vec<Vec<String>>>,
+    display_delay_ms: Option<u64>,
 }
 
 impl Config {
@@ -102,6 +169,27 @@ impl Config {
                     cfg.launch_session = v;
                 }
                 cfg.tty_shell_command = fc.tty_shell_command.filter(|v| !v.is_empty());
+                if let Some(c) = fc.compositor {
+                    if let Some(v) = c.enabled {
+                        cfg.compositor.enabled = v;
+                    }
+                    if let Some(cmd) = c.command.filter(|cmd| !cmd.is_empty()) {
+                        cfg.compositor.command = cmd;
+                    }
+                    if let Some(cmds) = c.display_commands {
+                        cfg.compositor.display_commands =
+                            cmds.into_iter().filter(|cmd| !cmd.is_empty()).collect();
+                    }
+                    if let Some(ms) = c.display_delay_ms {
+                        cfg.compositor.display_delay_ms = ms;
+                    }
+                }
+                if let Some(map) = fc.session_commands {
+                    cfg.session_commands = map
+                        .into_iter()
+                        .filter(|(key, argv)| !key.is_empty() && !argv.is_empty())
+                        .collect();
+                }
             }
             Err(e) => {
                 return Err(format!("无法解析配置 {}: {e}", path.display()));
@@ -149,6 +237,63 @@ mod tests {
         assert_eq!(cfg.pam_service, "login");
         assert!(cfg.launch_session);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn compositor_section_is_parsed() {
+        let path = temp_config(Some(
+            "[compositor]\nenabled = true\ncommand = [\"cage\", \"-s\", \"--\"]\n\
+             display_delay_ms = 2000\n\
+             display_commands = [[\"wlr-randr\", \"--output\", \"DP-1\", \"--mode\", \"2560x1440@320Hz\"]]\n",
+        ));
+        let cfg = Config::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(cfg.compositor.enabled);
+        assert_eq!(cfg.compositor.command, vec!["cage", "-s", "--"]);
+        assert_eq!(cfg.compositor.display_delay_ms, 2000);
+        assert_eq!(cfg.compositor.display_commands.len(), 1);
+        assert_eq!(cfg.compositor.display_commands[0][0], "wlr-randr");
+    }
+
+    #[test]
+    fn compositor_can_be_disabled() {
+        let path = temp_config(Some("[compositor]\nenabled = false\n"));
+        let cfg = Config::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!cfg.compositor.enabled);
+    }
+
+    #[test]
+    fn session_commands_are_matched_by_desktop_id() {
+        let path = temp_config(Some(
+            "[session_commands]\nniri = [\"/usr/bin/niri\", \"--session\"]\n",
+        ));
+        let cfg = Config::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let session = crate::sessions::Session {
+            name: "Niri".into(),
+            exec: "niri-session".into(),
+            kind: crate::sessions::SessionKind::Wayland,
+            desktop_names: Some("niri".into()),
+            desktop_id: Some("niri".into()),
+        };
+        assert_eq!(
+            cfg.session_command(&session),
+            Some(vec!["/usr/bin/niri".to_string(), "--session".to_string()])
+        );
+    }
+
+    #[test]
+    fn sessions_without_override_get_none() {
+        let cfg = Config::default();
+        let session = crate::sessions::Session {
+            name: "niri".into(),
+            exec: "niri-session".into(),
+            kind: crate::sessions::SessionKind::Wayland,
+            desktop_names: Some("niri".into()),
+            desktop_id: Some("niri".into()),
+        };
+        assert_eq!(cfg.session_command(&session), None);
     }
 
     #[test]

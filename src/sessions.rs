@@ -316,48 +316,34 @@ pub fn clean_exec(exec: &str) -> String {
     out.trim().to_string()
 }
 
-fn niri_program() -> String {
-    // Command::new("niri") would be resolved with greetd's PATH, not the PATH
-    // supplied in start_session's env.  Use an absolute path when we can.
-    for candidate in ["/usr/bin/niri", "/usr/local/bin/niri"] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    "niri".to_string()
-}
-
-fn niri_session_exec(exec: &str) -> bool {
-    let program = exec.split_whitespace().next().unwrap_or("");
-    program == "niri-session" || program.ends_with("/niri-session")
-}
-
 /// Command and extra environment for greetd's start_session.  greetd performs
 /// the actual spawn as the authenticated user.
-pub fn greetd_spec(session: &Session, user: &UserInfo) -> (Vec<String>, Vec<String>) {
+///
+/// `override_cmd` comes from `[session_commands]` in the configuration and is
+/// used verbatim; it exists for sessions whose `.desktop` Exec needs special
+/// handling (for example starting the compositor directly instead of going
+/// through a wrapper script).
+pub fn greetd_spec(
+    session: &Session,
+    user: &UserInfo,
+    override_cmd: Option<&[String]>,
+) -> (Vec<String>, Vec<String>) {
     let shell = if user.shell.is_empty() || user.shell.ends_with("nologin") {
         "/bin/sh"
     } else {
         &user.shell
     };
-    let cmd = if session.kind == SessionKind::Tty && session.exec.is_empty() {
+    let cmd = if let Some(argv) = override_cmd.filter(|argv| !argv.is_empty()) {
+        argv.to_vec()
+    } else if session.kind == SessionKind::Tty && session.exec.is_empty() {
         vec![shell.to_string(), "-l".to_string()]
     } else {
         let exec = clean_exec(&session.exec);
-        // niri-session starts niri through a freshly-created systemd user
-        // manager.  When greetd starts the session immediately after PAM, that
-        // manager can still be starting, and niri-session exits before
-        // starting niri.service.  niri --session is the same command used by
-        // niri.service itself, and does not depend on that race.
-        if niri_session_exec(&exec) {
-            vec![niri_program(), "--session".to_string()]
-        } else {
-            vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                format!("exec {exec}"),
-            ]
-        }
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("exec {exec}"),
+        ]
     };
 
     let mut env = Vec::new();
@@ -510,9 +496,8 @@ mod tests {
             desktop_names: Some("niri".into()),
             desktop_id: Some("niri".into()),
         };
-        let (cmd, env) = greetd_spec(&session, &user());
-        assert!(cmd[0].ends_with("niri"));
-        assert_eq!(cmd[1], "--session");
+        let (cmd, env) = greetd_spec(&session, &user(), None);
+        assert_eq!(cmd, vec!["/bin/sh", "-c", "exec niri-session"]);
         assert!(env.iter().any(|e| e == "XDG_SESSION_TYPE=wayland"));
         assert!(env.iter().any(|e| e == "XDG_SESSION_DESKTOP=niri"));
         assert!(!env.iter().any(|e| e.starts_with("XDG_RUNTIME_DIR=")));
@@ -520,9 +505,23 @@ mod tests {
     }
 
     #[test]
+    fn configured_command_overrides_desktop_exec() {
+        let session = Session {
+            name: "niri".into(),
+            exec: "niri-session".into(),
+            kind: SessionKind::Wayland,
+            desktop_names: Some("niri".into()),
+            desktop_id: Some("niri".into()),
+        };
+        let override_cmd = vec!["/usr/bin/niri".to_string(), "--session".to_string()];
+        let (cmd, _env) = greetd_spec(&session, &user(), Some(&override_cmd));
+        assert_eq!(cmd, override_cmd);
+    }
+
+    #[test]
     fn greetd_spec_uses_users_shell_for_tty_shell() {
         let session = tty_shell_session(None);
-        let (cmd, env) = greetd_spec(&session, &user());
+        let (cmd, env) = greetd_spec(&session, &user(), None);
         assert_eq!(cmd, vec!["/bin/zsh".to_string(), "-l".to_string()]);
         assert!(env.iter().any(|e| e == "XDG_SESSION_TYPE=tty"));
         assert!(env.iter().any(|e| e == "TERM=linux"));

@@ -1,5 +1,6 @@
 mod app;
 mod auth;
+mod compositor;
 mod config;
 mod fonts;
 mod greetd;
@@ -25,6 +26,7 @@ fn main() -> glib::ExitCode {
     let mut windowed = false;
     let mut user_override: Option<String> = None;
     let mut dev_mock = false;
+    let mut no_compositor = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -47,6 +49,7 @@ fn main() -> glib::ExitCode {
                 }
                 i += 1;
             }
+            "--no-compositor" => no_compositor = true,
             "--dry-power" => dry_power = true,
             "--dev-mock" => dev_mock = true,
             "--version" | "-V" => {
@@ -84,6 +87,8 @@ fn main() -> glib::ExitCode {
         }
     };
 
+    // Headless snapshot rendering needs no display and must not start a
+    // compositor.
     if let Some(dir) = snapshots {
         return match render_snapshots(&dir, &config, user_override.as_deref()) {
             Ok(()) => glib::ExitCode::SUCCESS,
@@ -92,6 +97,31 @@ fn main() -> glib::ExitCode {
                 glib::ExitCode::FAILURE
             }
         };
+    }
+
+    // Unless a display already exists, this process supervises the
+    // compositor and re-executes itself as its client.
+    if no_compositor {
+        if !compositor::has_display() {
+            eprintln!(
+                "phigrauth: --no-compositor given, but neither WAYLAND_DISPLAY nor DISPLAY is set"
+            );
+            return glib::ExitCode::FAILURE;
+        }
+    } else if compositor::should_supervise(&config) {
+        let forwarded: Vec<String> = std::env::args().skip(1).collect();
+        return match compositor::run(&config, &forwarded) {
+            Ok(code) => glib::ExitCode::from(code),
+            Err(e) => {
+                eprintln!("phigrauth: cannot start compositor: {e}");
+                glib::ExitCode::FAILURE
+            }
+        };
+    }
+    // Inside the managed compositor, or when using an existing display,
+    // apply the configured output settings before the UI is built.
+    if compositor::has_display() && config.compositor.enabled {
+        compositor::apply_display_settings(&config);
     }
 
     run_gtk(config, dry_power, windowed, user_override)
@@ -104,6 +134,7 @@ fn print_help() {
 Usage: phigrauth [options]
 
 Options:
+  --no-compositor     do not start a compositor; use the current display
   --user <name>       default user name
   --dry-power         do not run systemctl for F1/F2 (for testing)
 {dev_mock_flag}  --windowed          do not go fullscreen
@@ -115,7 +146,7 @@ Environment:
   PHIGRAUTH_USER{dev_mock_env}
 
 Configuration:
-  /etc/phigrauth/config.toml
+  /etc/phigrauth/config.toml ([compositor] manages cage and display setup)
 "#,
         dev_mock_flag = dev_mock_help_flag(),
         dev_mock_env = dev_mock_help_env(),

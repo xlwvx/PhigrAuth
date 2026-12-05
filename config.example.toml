@@ -31,3 +31,25 @@ launch_session = true
 # Optional command for the synthetic "tty shell" entry appended to the
 # environment list.  When omitted, the user's login shell is used.
 # tty_shell_command = ["/bin/bash", "-l"]
+
+# Built-in compositor management.  With `enabled = true` the process greetd
+# starts becomes a supervisor: if WAYLAND_DISPLAY/DISPLAY are absent it starts
+# the compositor below with itself as the client, so greetd can run phigrauth
+# directly (no wrapper script needed).  Set enabled = false to keep using an
+# external compositor/session.
+[compositor]
+enabled = true
+# Command prefix; phigrauth appends its own path and arguments.
+command = ["cage", "-s", "--"]
+# Applied inside the compositor before the UI is drawn.  Each entry is argv.
+# display_commands = [
+#   ["wlr-randr", "--output", "DP-1", "--mode", "2560x1440@320Hz"],
+# ]
+display_delay_ms = 0
+
+# Per-session command overrides, keyed by desktop id, display name or .desktop
+# Name (case-insensitive).  Used when a session must not be started through its
+# .desktop Exec.  This replaces the former hard-coded niri handling: without an
+# entry below, niri is launched through its normal `Exec=niri-session`.
+# [session_commands]
+# niri = ["/usr/bin/niri", "--session"]
