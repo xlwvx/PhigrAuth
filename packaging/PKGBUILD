@@ -1,6 +1,6 @@
 # Maintainer: PhigrAuth contributors
 pkgname=phigrauth
-pkgver=0.1.2
+pkgver=0.1.2.1
 pkgrel=0
 pkgdesc="PhigrAuth — a Phigros themed TTY session manager / greeter"
 arch=('x86_64' 'aarch64')
@@ -47,3 +47,4 @@ package() {
   install -Dm644 assets/fonts/LICENSE-Noto-CJK.txt \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE-Noto-CJK.txt"
 }
+sha256sums=('c982aa528a01a203aaf6190d65c703759083dd7a2d1511c2b38bef181c9db5aa')

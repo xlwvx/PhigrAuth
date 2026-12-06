@@ -1,6 +1,6 @@
 [package]
 name = "phigrauth"
-version = "0.1.2"
+version = "0.1.2-1"
 edition = "2021"
 description = "PhigrAuth — a TTY greeter / session manager"
 license = "GPL-2.0-only"

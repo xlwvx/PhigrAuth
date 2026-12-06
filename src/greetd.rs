@@ -17,10 +17,55 @@ use serde_json::{json, Value};
 
 const MAX_MESSAGE: usize = 1024 * 1024;
 
+/// A greetd session that exists but has not been started yet.
+///
+/// greetd keeps exactly one session "under configuration" at a time and
+/// rejects a second `create_session` with *"a session is already being
+/// configured"*.  A failed login therefore must send `cancel_session` before
+/// giving up, otherwise every later attempt fails.
+#[derive(Debug)]
+struct Pending {
+    stream: UnixStream,
+    /// `start_session` has been sent; the session must not be cancelled.
+    started: bool,
+    /// `create_session` was accepted, so a session is ours to cancel.
+    created: bool,
+}
+
+impl Pending {
+    fn set_timeouts(&self, read: Duration, write: Duration) {
+        self.stream.set_read_timeout(Some(read)).ok();
+        self.stream.set_write_timeout(Some(write)).ok();
+    }
+
+    fn stream_mut(&mut self) -> &mut UnixStream {
+        &mut self.stream
+    }
+
+    /// Send `cancel_session` and wait (briefly) for the acknowledgement so the
+    /// next `create_session` finds greetd idle again.
+    fn cancel(&mut self) {
+        self.set_timeouts(Duration::from_millis(500), Duration::from_millis(500));
+        if send_message(self.stream_mut(), &json!({"type": "cancel_session"})).is_err() {
+            return;
+        }
+        // Best effort: greetd is free to skip the reply, costing only the read
+        // timeout above.
+        let _ = read_message(self.stream_mut());
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.created && !self.started {
+            self.cancel();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Session {
-    stream: UnixStream,
-    started: bool,
+    pending: Pending,
 }
 
 #[derive(Debug)]
@@ -93,30 +138,39 @@ fn error_from_response(value: &Value) -> AuthError {
 }
 
 fn authenticate_at(path: &Path, username: &str, password: &str) -> Result<Session, AuthError> {
-    let mut stream = UnixStream::connect(path)
+    let stream = UnixStream::connect(path)
         .map_err(|e| AuthError::Error(format!("无法连接 greetd socket {}: {e}", path.display())))?;
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
+    // Own the connection through a guard so that every early return — wrong
+    // password, PAM error, timeout, unknown reply — cancels the session
+    // greetd is holding.  Without that, greetd keeps answering
+    // "a session is already being configured" to the next attempt.
+    let mut pending = Pending {
+        stream,
+        started: false,
+        created: false,
+    };
+
     send_message(
-        &mut stream,
+        pending.stream_mut(),
         &json!({"type": "create_session", "username": username}),
     )
     .map_err(AuthError::Error)?;
+    pending.created = true;
 
     // PAM may ask any number of questions, but this compact UI only has one
     // password field.  Answer the first secret prompt with the password and
     // acknowledge everything else without inventing more credentials.
     let mut password_sent = false;
     for _ in 0..128 {
-        let response = read_message(&mut stream).map_err(AuthError::Error)?;
+        let response = read_message(pending.stream_mut()).map_err(AuthError::Error)?;
         match response_type(&response) {
-            "success" => {
-                return Ok(Session {
-                    stream,
-                    started: false,
-                });
-            }
+            "success" => return Ok(Session { pending }),
+            // A rejection here means authentication failed; the session is
+            // still "under configuration" in greetd and the guard's cancel
+            // releases it.
             "error" => return Err(error_from_response(&response)),
             "auth_message" => {
                 let kind = response
@@ -129,7 +183,7 @@ fn authenticate_at(path: &Path, username: &str, password: &str) -> Result<Sessio
                 } else {
                     json!({"type": "post_auth_message_response", "response": ""})
                 };
-                send_message(&mut stream, &reply).map_err(AuthError::Error)?;
+                send_message(pending.stream_mut(), &reply).map_err(AuthError::Error)?;
             }
             other => {
                 return Err(AuthError::Error(format!(
@@ -147,38 +201,20 @@ pub fn authenticate(username: &str, password: &str) -> Result<Session, AuthError
     authenticate_at(Path::new(&path), username, password)
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        if self.started {
-            return;
-        }
-        // Never block shutdown for long; this is best-effort cleanup of a
-        // prepared (but unstarted) greetd session.
-        self.stream
-            .set_write_timeout(Some(Duration::from_millis(250)))
-            .ok();
-        let _ = send_message(&mut self.stream, &json!({"type": "cancel_session"}));
-    }
-}
-
 impl Session {
     /// Ask greetd to start the configured session.  greetd starts it after the
     /// greeter process exits, so callers should quit immediately on success.
     pub fn start(&mut self, cmd: Vec<String>, env: Vec<String>) -> Result<(), String> {
-        self.stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .ok();
-        self.stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .ok();
+        self.pending
+            .set_timeouts(Duration::from_secs(3), Duration::from_secs(2));
         send_message(
-            &mut self.stream,
+            &mut self.pending.stream,
             &json!({"type": "start_session", "cmd": cmd, "env": env}),
         )?;
         // Once the request is on the wire we must not send cancel_session on
         // drop; greetd may already be starting the session.
-        self.started = true;
-        let response = read_message(&mut self.stream)?;
+        self.pending.started = true;
+        let response = read_message(&mut self.pending.stream)?;
         match response_type(&response) {
             "success" => Ok(()),
             "error" => {
@@ -344,6 +380,111 @@ mod tests {
     }
 
     #[test]
+    fn failed_authentication_cancels_the_greetd_session() {
+        // Reproduces the reported bug: after a wrong password greetd still had
+        // a session under configuration, so the next create_session was
+        // rejected with "a session is already being configured".
+        let path = socket_path();
+        let server_path = path.clone();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&server_path).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_message(&mut stream).unwrap(); // create_session
+            send_message(
+                &mut stream,
+                &json!({
+                    "type": "auth_message",
+                    "auth_message_type": "secret",
+                    "auth_message": "Password:"
+                }),
+            )
+            .unwrap();
+            let _ = read_message(&mut stream).unwrap(); // wrong password
+            send_message(
+                &mut stream,
+                &json!({"type": "error", "error_type": "auth_error", "description": "bad"}),
+            )
+            .unwrap();
+            let cancel = read_message(&mut stream).unwrap();
+            assert_eq!(response_type(&cancel), "cancel_session");
+            send_message(&mut stream, &json!({"type": "success"})).unwrap();
+            let _ = std::fs::remove_file(&server_path);
+        });
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match authenticate_at(&path, "alice", "wrong") {
+            Err(AuthError::Failure(_)) => {}
+            other => panic!("expected auth failure, got {other:?}"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retry_after_failure_succeeds() {
+        // One greetd-like server that rejects the first password, expects
+        // cancel_session, then accepts a second attempt on a new connection.
+        let path = socket_path();
+        let server_path = path.clone();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&server_path).unwrap();
+
+            // First attempt: wrong password, then cancel.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_message(&mut stream).unwrap();
+            send_message(
+                &mut stream,
+                &json!({"type": "auth_message", "auth_message_type": "secret"}),
+            )
+            .unwrap();
+            let _ = read_message(&mut stream).unwrap();
+            send_message(
+                &mut stream,
+                &json!({"type": "error", "error_type": "auth_error", "description": "bad"}),
+            )
+            .unwrap();
+            let cancel = read_message(&mut stream).unwrap();
+            assert_eq!(response_type(&cancel), "cancel_session");
+            send_message(&mut stream, &json!({"type": "success"})).unwrap();
+
+            // Second attempt must be accepted, not "already being configured".
+            let (mut stream, _) = listener.accept().unwrap();
+            let create = read_message(&mut stream).unwrap();
+            assert_eq!(response_type(&create), "create_session");
+            send_message(
+                &mut stream,
+                &json!({"type": "auth_message", "auth_message_type": "secret"}),
+            )
+            .unwrap();
+            let answer = read_message(&mut stream).unwrap();
+            assert_eq!(answer["response"], "right");
+            send_message(&mut stream, &json!({"type": "success"})).unwrap();
+            let start = read_message(&mut stream).unwrap();
+            assert_eq!(response_type(&start), "start_session");
+            send_message(&mut stream, &json!({"type": "success"})).unwrap();
+            let _ = std::fs::remove_file(&server_path);
+        });
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            authenticate_at(&path, "alice", "wrong"),
+            Err(AuthError::Failure(_))
+        ));
+        let mut session = authenticate_at(&path, "alice", "right").expect("retry must succeed");
+        let _ = session
+            .start(vec!["/bin/true".into()], Vec::new())
+            .map_err(|e| panic!("start failed: {e}"));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn dropping_prepared_session_sends_cancel() {
         let path = socket_path();
         let server_path = path.clone();
@@ -354,6 +495,7 @@ mod tests {
             send_message(&mut stream, &json!({"type": "success"})).unwrap();
             let cancel = read_message(&mut stream).unwrap();
             assert_eq!(response_type(&cancel), "cancel_session");
+            send_message(&mut stream, &json!({"type": "success"})).unwrap();
             let _ = std::fs::remove_file(&server_path);
         });
         for _ in 0..100 {
