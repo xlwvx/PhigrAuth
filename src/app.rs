@@ -385,6 +385,8 @@ impl App {
                                     selected,
                                     &launch_user,
                                     override_cmd.as_deref(),
+                                    self.config.session_log.as_deref(),
+                                    self.config.wait_for_systemd,
                                 );
                                 eprintln!("phigrauth: starting greetd session {cmd:?}");
                                 if let Err(e) = session.start(cmd, env) {

@@ -316,36 +316,99 @@ pub fn clean_exec(exec: &str) -> String {
     out.trim().to_string()
 }
 
+fn quote_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_c(script: &str) -> Vec<String> {
+    vec!["/bin/sh".to_string(), "-c".to_string(), shell_quote(script)]
+}
+
+fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for c in value.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Wait until the per-user systemd manager (and its D-Bus) answers.
+///
+/// greetd opens the PAM session and starts the session command immediately;
+/// the user manager is started asynchronously by systemd-logind and needs
+/// roughly 100-200ms to bring up its bus.  Session wrappers such as
+/// `niri-session` call `systemctl --user` right away and simply exit when the
+/// bus is not there yet, which looks like "niri does not start" with no logs.
+/// A short readiness loop before `exec` makes every session start reliable
+/// without any per-session command override.
+fn wait_for_user_systemd() -> &'static str {
+    r#"if [ -d /run/systemd/system ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then sctl=$(command -v systemctl 2>/dev/null || echo /usr/bin/systemctl); if [ -x "$sctl" ]; then i=0; while [ "$i" -lt 100 ]; do "$sctl" --user show-environment >/dev/null 2>&1 && break; i=$((i+1)); sleep 0.05; done; fi; fi"#
+}
+
 /// Command and extra environment for greetd's start_session.  greetd performs
 /// the actual spawn as the authenticated user.
 ///
 /// `override_cmd` comes from `[session_commands]` in the configuration and is
-/// used verbatim; it exists for sessions whose `.desktop` Exec needs special
-/// handling (for example starting the compositor directly instead of going
-/// through a wrapper script).
+/// used instead of the `.desktop` Exec.  Graphical sessions are always run
+/// through a small shell preamble that waits for the user systemd bus, then
+/// `exec`s the real command.  `session_log` optionally captures stdout/stderr.
+/// `wait_for_systemd` toggles the readiness preamble.
 pub fn greetd_spec(
     session: &Session,
     user: &UserInfo,
     override_cmd: Option<&[String]>,
+    session_log: Option<&Path>,
+    wait_for_systemd: bool,
 ) -> (Vec<String>, Vec<String>) {
     let shell = if user.shell.is_empty() || user.shell.ends_with("nologin") {
         "/bin/sh"
     } else {
         &user.shell
     };
-    let cmd = if let Some(argv) = override_cmd.filter(|argv| !argv.is_empty()) {
-        argv.to_vec()
-    } else if session.kind == SessionKind::Tty && session.exec.is_empty() {
-        vec![shell.to_string(), "-l".to_string()]
-    } else {
-        let exec = clean_exec(&session.exec);
-        vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            format!("exec {exec}"),
-        ]
-    };
 
+    if session.kind == SessionKind::Tty {
+        let cmd = if let Some(argv) = override_cmd.filter(|argv| !argv.is_empty()) {
+            vec![quote_argv(argv)]
+        } else if session.exec.is_empty() {
+            vec![shell.to_string(), "-l".to_string()]
+        } else {
+            shell_c(&format!("exec {}", clean_exec(&session.exec)))
+        };
+        return (cmd, session_env(session));
+    }
+
+    let exec = if let Some(argv) = override_cmd.filter(|argv| !argv.is_empty()) {
+        quote_argv(argv)
+    } else {
+        clean_exec(&session.exec)
+    };
+    let mut script = if wait_for_systemd {
+        format!("{}; exec {exec}", wait_for_user_systemd())
+    } else {
+        format!("exec {exec}")
+    };
+    if let Some(log) = session_log {
+        script.push_str(&format!(" > {} 2>&1", shell_quote(&log.to_string_lossy())));
+    }
+    // greetd joins the `cmd` array with spaces and runs it as
+    // `/bin/sh -c "[profile...]; exec <joined>"`.  Passing the script as a
+    // separate array element therefore splits it into words at the outer
+    // shell (the old command became `/bin/sh -c exec niri-session`, which ran
+    // `exec` with no arguments and exited immediately).  Quote the whole
+    // script as a single argument for the inner shell.
+    (shell_c(&script), session_env(session))
+}
+
+fn session_env(session: &Session) -> Vec<String> {
     let mut env = Vec::new();
     match session.kind {
         SessionKind::Wayland => env.push("XDG_SESSION_TYPE=wayland".to_string()),
@@ -365,7 +428,7 @@ pub fn greetd_spec(
     ));
     // Do not override XDG_RUNTIME_DIR or PATH here: PAM/pam_systemd already
     // created them, and start_session env is appended on top of that.
-    (cmd, env)
+    env
 }
 
 pub fn launch_session(session: &Session, user: &UserInfo) -> std::io::Result<()> {
@@ -477,6 +540,15 @@ pub fn run_power(command: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Decode the single-quoted shell word produced by `shell_quote`.
+    fn unquote(word: &str) -> String {
+        let inner = word
+            .strip_prefix('\'')
+            .and_then(|w| w.strip_suffix('\''))
+            .unwrap_or(word);
+        inner.replace("'\\''", "'")
+    }
+
     fn user() -> UserInfo {
         UserInfo {
             name: "alice".into(),
@@ -496,8 +568,12 @@ mod tests {
             desktop_names: Some("niri".into()),
             desktop_id: Some("niri".into()),
         };
-        let (cmd, env) = greetd_spec(&session, &user(), None);
-        assert_eq!(cmd, vec!["/bin/sh", "-c", "exec niri-session"]);
+        let (cmd, env) = greetd_spec(&session, &user(), None, None, true);
+        assert_eq!(cmd[0], "/bin/sh");
+        assert_eq!(cmd[1], "-c");
+        let script = unquote(&cmd[2]);
+        assert!(script.contains("--user show-environment"));
+        assert!(script.ends_with("exec niri-session"));
         assert!(env.iter().any(|e| e == "XDG_SESSION_TYPE=wayland"));
         assert!(env.iter().any(|e| e == "XDG_SESSION_DESKTOP=niri"));
         assert!(!env.iter().any(|e| e.starts_with("XDG_RUNTIME_DIR=")));
@@ -514,14 +590,82 @@ mod tests {
             desktop_id: Some("niri".into()),
         };
         let override_cmd = vec!["/usr/bin/niri".to_string(), "--session".to_string()];
-        let (cmd, _env) = greetd_spec(&session, &user(), Some(&override_cmd));
-        assert_eq!(cmd, override_cmd);
+        let (cmd, _env) = greetd_spec(&session, &user(), Some(&override_cmd), None, true);
+        let script = unquote(&cmd[2]);
+        assert!(script.ends_with("exec '/usr/bin/niri' '--session'"));
+    }
+
+    #[test]
+    fn session_log_redirects_graphical_session_output() {
+        let session = Session {
+            name: "niri".into(),
+            exec: "niri-session".into(),
+            kind: SessionKind::Wayland,
+            desktop_names: Some("niri".into()),
+            desktop_id: Some("niri".into()),
+        };
+        let (cmd, _env) = greetd_spec(
+            &session,
+            &user(),
+            None,
+            Some(Path::new("/tmp/niri log.txt")),
+            true,
+        );
+        let script = unquote(&cmd[2]);
+        assert!(script.contains("exec niri-session > '/tmp/niri log.txt' 2>&1"));
+    }
+
+    #[test]
+    fn greetd_wrapped_command_runs_and_creates_log() {
+        use std::process::Command;
+        let session = Session {
+            name: "test".into(),
+            exec: "true".into(),
+            kind: SessionKind::Wayland,
+            desktop_names: Some("test".into()),
+            desktop_id: Some("test".into()),
+        };
+        let log = std::env::temp_dir().join(format!(
+            "phigrauth-session-log-test-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let (cmd, _env) = greetd_spec(&session, &user(), None, Some(&log), true);
+        // Simulate greetd: join cmd with spaces and wrap with the profile
+        // preamble plus `exec`.
+        let joined = cmd.join(" ");
+        let wrapper = format!(
+            "[ -f /etc/profile ] && . /etc/profile; [ -f $HOME/.profile ] && . $HOME/.profile; exec {joined}"
+        );
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&wrapper)
+            .status()
+            .unwrap();
+        assert!(status.success(), "wrapped command failed: {status}");
+        assert!(log.exists(), "session_log was not created");
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn wait_for_systemd_can_be_disabled_in_script() {
+        let session = Session {
+            name: "niri".into(),
+            exec: "niri-session".into(),
+            kind: SessionKind::Wayland,
+            desktop_names: Some("niri".into()),
+            desktop_id: Some("niri".into()),
+        };
+        let (cmd, _env) = greetd_spec(&session, &user(), None, None, false);
+        let script = unquote(&cmd[2]);
+        assert!(!script.contains("show-environment"));
+        assert_eq!(script, "exec niri-session");
     }
 
     #[test]
     fn greetd_spec_uses_users_shell_for_tty_shell() {
         let session = tty_shell_session(None);
-        let (cmd, env) = greetd_spec(&session, &user(), None);
+        let (cmd, env) = greetd_spec(&session, &user(), None, None, true);
         assert_eq!(cmd, vec!["/bin/zsh".to_string(), "-l".to_string()]);
         assert!(env.iter().any(|e| e == "XDG_SESSION_TYPE=tty"));
         assert!(env.iter().any(|e| e == "TERM=linux"));

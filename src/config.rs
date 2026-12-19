@@ -49,6 +49,11 @@ pub struct Config {
     pub launch_session: bool,
     pub tty_shell_command: Option<Vec<String>>,
     pub compositor: CompositorConfig,
+    /// Wait for the per-user systemd manager / D-Bus before starting a
+    /// graphical session (default on).
+    pub wait_for_systemd: bool,
+    /// Optional file that receives the launched session's stdout/stderr.
+    pub session_log: Option<PathBuf>,
     /// Explicit commands for sessions whose `.desktop` Exec is not usable
     /// directly, keyed by desktop id or session name (case-insensitive).
     pub session_commands: HashMap<String, Vec<String>>,
@@ -67,6 +72,8 @@ impl Default for Config {
             launch_session: true,
             tty_shell_command: None,
             compositor: CompositorConfig::default(),
+            wait_for_systemd: true,
+            session_log: None,
             session_commands: HashMap::new(),
         }
     }
@@ -107,6 +114,8 @@ struct FileConfig {
     launch_session: Option<bool>,
     tty_shell_command: Option<Vec<String>>,
     compositor: Option<FileCompositor>,
+    wait_for_systemd: Option<bool>,
+    session_log: Option<String>,
     session_commands: Option<HashMap<String, Vec<String>>>,
 }
 
@@ -184,6 +193,10 @@ impl Config {
                         cfg.compositor.display_delay_ms = ms;
                     }
                 }
+                if let Some(v) = fc.wait_for_systemd {
+                    cfg.wait_for_systemd = v;
+                }
+                cfg.session_log = fc.session_log.filter(|s| !s.is_empty()).map(PathBuf::from);
                 if let Some(map) = fc.session_commands {
                     cfg.session_commands = map
                         .into_iter()
@@ -281,6 +294,29 @@ mod tests {
             cfg.session_command(&session),
             Some(vec!["/usr/bin/niri".to_string(), "--session".to_string()])
         );
+    }
+
+    #[test]
+    fn wait_for_systemd_can_be_disabled() {
+        let path = temp_config(Some("wait_for_systemd = false\n"));
+        let cfg = Config::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!cfg.wait_for_systemd);
+    }
+
+    #[test]
+    fn wait_for_systemd_defaults_to_enabled() {
+        let path = temp_config(None);
+        let cfg = Config::load_from(&path).unwrap();
+        assert!(cfg.wait_for_systemd);
+    }
+
+    #[test]
+    fn session_log_is_parsed() {
+        let path = temp_config(Some("session_log = \"/tmp/pg.log\"\n"));
+        let cfg = Config::load_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.session_log, Some(PathBuf::from("/tmp/pg.log")));
     }
 
     #[test]

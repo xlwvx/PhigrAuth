@@ -41,7 +41,7 @@ Arch Linux 示例：
 
 ```bash
 sudo pacman -S --needed rust pkgconf gtk4 pam
-cargo build --release
+cargo build --release --lock
 ```
 
 字体无需安装：`assets/fonts/` 下已内嵌 Saira Medium、Source Sans Pro Regular 和用于中文回退的 Noto Sans CJK SC 子集。若希望任意中文用户名（超出 UI 子集字符）也能显示，建议系统再安装一个 CJK 字体；否则这些额外字符会依赖系统回退。
@@ -64,6 +64,8 @@ cd packaging
 - 首次构建需要联网下载 crate；软件包安装到 `/usr/bin/phigrauth`，文档在 `/usr/share/doc/phigrauth`，许可证在 `/usr/share/licenses/phigrauth`。
 - 软件包安装/升级时，如果 `/etc/phigrauth/config.toml` 不存在，会从 `config.example.toml` 放置默认配置；已有配置不会被覆盖。
 - 构建完成后也可以直接安装：`sudo pacman -U packaging/phigrauth-0.1.1-2-x86_64.pkg.tar.zst`。
+
+如果不想使用这ai生成的构建脚本，请手动运行`cargo build --rekease --lock`，然后把`target/release/phigrauth`复制到`/usr/bin`。
 
 ## 运行
 
@@ -91,7 +93,7 @@ cd packaging
 
 ## 配置
 
-程序**只读取** `/etc/phigrauth/config.toml`。文件不存在时使用内置默认值；软件包安装时若该文件不存在，会放置默认配置。示例见 [`config.example.toml`](config.example.toml)，默认值定义见 `src/config.rs`。
+程序**只读取** `/etc/phigrauth/config.toml`。文件不存在时使用内置默认值；软件包安装时若该文件不存在，会放置默认配置。不使用软件包安装时记得手动放置配置：[`config.example.toml`](config.example.toml)。默认值定义见 `src/config.rs`。
 
 ```toml
 auth_backend = "auto"
@@ -103,6 +105,8 @@ poweroff_command = ["systemctl", "poweroff"]
 reboot_command = ["systemctl", "reboot"]
 launch_session = true
 # tty_shell_command = ["/bin/bash", "-l"]
+wait_for_systemd = true
+# session_log = "/tmp/phigrauth-session.log"
 
 [compositor]
 enabled = true
@@ -119,6 +123,7 @@ display_delay_ms = 0
 - `sessions_dirs`：默认由 `XDG_DATA_DIRS` 推导（通常包含 `/usr/local/share` 和 `/usr/share` 下的 `wayland-sessions`/`xsessions`）；显式配置会覆盖。
 - `launch_session = false`：验证成功后只退出，不启动会话（开发/截图用）。
 - `tty_shell_command`：可选，覆盖 `tty shell` 选项执行的命令；未设置时使用用户 passwd 中的登录 shell（`-l`）。
+- `wait_for_systemd`：图形会话启动前是否等待当前用户的 systemd 管理器和 D-Bus 就绪（默认 `true`，最多约 5 秒）；设为 `false` 则直接 `exec` 原命令。
 - `[compositor]`：内置合成器管理（`enabled`、`command`、`display_commands`、`display_delay_ms`），详见下文“作为真正的 TTY greeter”。
 - `[session_commands]`：按会话覆盖启动命令（键为 desktop id / 显示名 / `Name`），未配置时不覆盖任何会话。
 - 会话列表来自 `.desktop` 文件；支持 `Name[zh_CN]` 等本地化名称、`TryExec` 和按 desktop id 去重；`env:` 后显示 `DesktopNames` 的首项，因此 `niri.desktop` 显示为 `niri`；`tty shell` 始终位于列表末尾。
@@ -157,6 +162,12 @@ command = "/usr/bin/phigrauth"
 user = "greeter"
 ```
 
+设置完greetd后记得启动greetd服务：
+
+```bash
+systemctl enable greetd.service
+```
+
 合成器和显示设置都在 `/etc/phigrauth/config.toml` 中配置：
 
 ```toml
@@ -179,14 +190,26 @@ display_delay_ms = 2000
 
 `tty shell` 在 greetd 模式下由 greetd 以认证用户身份启动登录 shell；在本地 PAM 模式下则继承 greeter 的 stdio。
 
-会话启动方式默认直接使用 `.desktop` 的 `Exec`。个别会话（例如 niri 在 greetd 刚创建 systemd user manager 时 `niri-session` 可能过早退出）可以用 `[session_commands]` 覆盖，按键为 desktop id、显示名或 `.desktop` 的 `Name`（不区分大小写）：
+会话启动方式默认直接使用 `.desktop` 的 `Exec`。图形会话启动前会先等待当前用户的 systemd 管理器和 D-Bus 就绪（最多约 5 秒），再 `exec` 原命令，不需要为 niri 单独配置启动命令，也不需要再通过 `niri --session` 绕过 `niri-session`。该等待逻辑可通过顶层配置 `wait_for_systemd = false` 关闭。
+
+> **注意 greetd 的命令拼接方式**：greetd 会把 `start_session` 的 `cmd` 数组用空格拼接，再放进 `/bin/sh -c "[profile...]; exec <拼接结果>"` 执行。因此 PhigrAuth 给 greetd 的命令是 `/bin/sh -c '<完整脚本>'`，脚本整体作为一个带引号的参数传入；否则脚本会被外层 shell 按空格拆开，导致会话命令立刻退出（这也是此前 niri 默认启动失败、`session_log` 文件不生成的原因）。
+
+个别会话仍可用 `[session_commands]` 覆盖启动命令（键为 desktop id、显示名或 `.desktop` 的 `Name`，不区分大小写）：
 
 ```toml
 [session_commands]
 niri = ["/usr/bin/niri", "--session"]
 ```
 
-不配置该项时不会对任何会话做特殊处理。
+调试会话启动问题时，可以临时把会话的 stdout/stderr 写入文件：
+
+```toml
+session_log = "/tmp/phigrauth-session.log"
+```
+
+该选项对图形会话生效，`tty shell` 不受影响。
+
+`[session_commands]` 的每一项按 argv 处理（会逐个 shell 转义），不是 shell 语法；需要 shell 语法时写成 `["/bin/sh", "-c", "..."]`。PhigrAuth 自身的日志输出到 stderr；若用 `phigrauth | tee file` 抓取，需写成 `phigrauth 2>&1 | tee file` 或 `phigrauth > file 2>&1`。
 
 ## 操作
 

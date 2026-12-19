@@ -32,6 +32,13 @@ launch_session = true
 # environment list.  When omitted, the user's login shell is used.
 # tty_shell_command = ["/bin/bash", "-l"]
 
+# Wait for the user's systemd manager / D-Bus before starting a graphical
+# session.  Set to false to launch the .desktop Exec immediately.
+wait_for_systemd = false
+
+# Optional: capture the graphical session's stdout/stderr for debugging.
+# session_log = "/tmp/phigrauth-session.log"
+
 # Built-in compositor management.  With `enabled = true` the process greetd
 # starts becomes a supervisor: if WAYLAND_DISPLAY/DISPLAY are absent it starts
 # the compositor below with itself as the client, so greetd can run phigrauth
@@ -47,9 +54,13 @@ command = ["cage", "-s", "--"]
 # ]
 display_delay_ms = 0
 
+# Graphical sessions are launched after waiting for the user's systemd
+# manager / D-Bus to become ready, so wrappers like niri-session work without
+# any per-session override.
+
 # Per-session command overrides, keyed by desktop id, display name or .desktop
 # Name (case-insensitive).  Used when a session must not be started through its
-# .desktop Exec.  This replaces the former hard-coded niri handling: without an
-# entry below, niri is launched through its normal `Exec=niri-session`.
+# .desktop Exec.  Each entry is an argv list (shell-quoted automatically), not
+# shell syntax; use ["/bin/sh", "-c", "..."] if you need a shell.
 # [session_commands]
 # niri = ["/usr/bin/niri", "--session"]
