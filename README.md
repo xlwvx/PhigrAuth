@@ -10,7 +10,7 @@
 - 准备依赖软件包
   - Phigrauth需要的编译依赖：rust
   - 需要的运行依赖：greetd、一个Wayland合成器（推荐使用cage，如果使用别的合成器记得配置）
-- 准备好依赖以后就去[最新release页面](https://github.com/xlwvx/PhigrAuth/release/latest)下载源代码。
+- 准备好依赖以后就去[最新release页面](https://github.com/xlwvx/PhigrAuth/releases/latest)下载源代码。
 - 按照下文`构建`中所说的构建Phigrauth，把构建出来的二进制文件放在`/usr/bin`中。
 - 按照下文`配置`中所说的配置greetd的配置文件和Phigrauth。
 - 启动greetd服务
